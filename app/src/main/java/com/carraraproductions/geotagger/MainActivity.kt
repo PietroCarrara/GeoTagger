@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -44,6 +45,8 @@ import com.carraraproductions.geotagger.ui.theme.GeoTaggerTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 import kotlin.math.abs
 
 /**
@@ -52,9 +55,8 @@ import kotlin.math.abs
 data class PhotoInfo(
     val uri: Uri,
     val name: String,
-    val dateTaken: Long?,
-    val latitude: Double?,
-    val longitude: Double?
+    val dateTaken: LocalDateTime,
+    val latLon: Pair<Double, Double>?,
 )
 
 class MainActivity : ComponentActivity() {
@@ -95,8 +97,8 @@ fun GeoTaggerApp() {
                 statusMessage = "Scanning storage..."
                 isScanning = true
                 val allPhotos = scanPhotos(context)
-                photosWithGps = allPhotos.filter { it.latitude != null }
-                photosWithoutGps = allPhotos.filter { it.latitude == null }
+                photosWithGps = allPhotos.filter { it.latLon != null }
+                photosWithoutGps = allPhotos.filter { it.latLon == null }
                 isScanning = false
                 statusMessage = "Found ${allPhotos.size} images."
             }
@@ -126,8 +128,8 @@ fun GeoTaggerApp() {
                             statusMessage = "Scanning storage..."
                             isScanning = true
                             val allPhotos = scanPhotos(context)
-                            photosWithGps = allPhotos.filter { it.latitude != null }
-                            photosWithoutGps = allPhotos.filter { it.latitude == null }
+                            photosWithGps = allPhotos.filter { it.latLon != null }
+                            photosWithoutGps = allPhotos.filter { it.latLon == null }
                             isScanning = false
                             statusMessage = "Scan complete."
                         }
@@ -199,8 +201,7 @@ suspend fun scanPhotos(context: Context): List<PhotoInfo> = withContext(Dispatch
     val photoList = mutableListOf<PhotoInfo>()
     val projection = arrayOf(
         MediaStore.Images.Media._ID,
-        MediaStore.Images.Media.DISPLAY_NAME,
-        MediaStore.Images.Media.DATE_TAKEN
+        MediaStore.Images.Media.DISPLAY_NAME
     )
 
     val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
@@ -214,34 +215,36 @@ suspend fun scanPhotos(context: Context): List<PhotoInfo> = withContext(Dispatch
     )?.use { cursor ->
         val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
         val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
-        val dateColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_TAKEN)
 
         while (cursor.moveToNext()) {
             val id = cursor.getLong(idColumn)
             val name = cursor.getString(nameColumn)
-            val dateTaken = cursor.getLong(dateColumn)
             val uri = ContentUris.withAppendedId(collection, id)
-
-            var lat: Double? = null
-            var lon: Double? = null
 
             try {
                 // To read GPS metadata on Android 10+, we must request the original URI
                 val photoUri = MediaStore.setRequireOriginal(uri)
                 context.contentResolver.openInputStream(photoUri)?.use { input ->
                     val exif = ExifInterface(input)
+
+                    val dateTimeNullable = LocalDateTime.parse(exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL),
+                        DateTimeFormatter.ofPattern("yyyy:MM:dd HH:mm:ss"))
+                    val dateTime = dateTimeNullable ?: continue
+
                     val latLong = exif.latLong
                     if (latLong != null && latLong.size >= 2) {
-                        lat = latLong[0]
-                        lon = latLong[1]
+                        val lat = latLong[0]
+                        val lon = latLong[1]
+
+                        photoList.add(PhotoInfo(uri, name, dateTime, Pair(lat, lon)))
+                    } else {
+                        photoList.add(PhotoInfo(uri, name, dateTime, null))
                     }
+
                 }
             } catch (e: Exception) {
-                // If setRequireOriginal fails or file is not accessible, 
-                // we try reading without GPS if possible, but here we just leave lat/lon null
+                Log.e("scanPhotos", "Something went wrong when reading the image's metadata (uri: ${uri})", e)
             }
-
-            photoList.add(PhotoInfo(uri, name, if (dateTaken > 0) dateTaken else null, lat, lon))
         }
     }
     photoList
@@ -252,18 +255,6 @@ suspend fun scanPhotos(context: Context): List<PhotoInfo> = withContext(Dispatch
  */
 fun findMatches(tagged: List<PhotoInfo>, untagged: List<PhotoInfo>): List<Pair<PhotoInfo, PhotoInfo>> {
     val matches = mutableListOf<Pair<PhotoInfo, PhotoInfo>>()
-    val thresholdMs = 15 * 60 * 1000 // 15 minutes
-
-    for (un in untagged) {
-        val unTime = un.dateTaken ?: continue
-        // Find the tagged photo closest in time
-        val bestMatch = tagged
-            .filter { it.dateTaken != null }
-            .minByOrNull { abs(it.dateTaken!! - unTime) }
-
-        if (bestMatch != null && abs(bestMatch.dateTaken!! - unTime) < thresholdMs) {
-            matches.add(un to bestMatch)
-        }
-    }
+    // TODO
     return matches
 }
