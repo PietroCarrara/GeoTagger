@@ -124,7 +124,8 @@ fun GeoTaggerApp() {
             scope.launch {
                 statusMessage = "Applying GPS updates..."
                 isScanning = true
-                val updatedCount = applyGpsUpdates(context, matches)
+                val updatedCount = applyGpsUpdates(context, matches.take(2000))
+                matches = matches.drop(2000)
                 isScanning = false
                 statusMessage = "Successfully updated $updatedCount images!"
             }
@@ -213,13 +214,13 @@ fun GeoTaggerApp() {
                 Button(
                     onClick = {
                         // Request user permission to modify files
-                        val urisToModify = matches.map { it.first.uri }
+                        val urisToModify = matches.take(2000).map { it.first.uri }
                         val pendingIntent = MediaStore.createWriteRequest(context.contentResolver, urisToModify)
                         writeLauncher.launch(IntentSenderRequest.Builder(pendingIntent).build())
                     },
                     enabled = !isScanning
                 ) {
-                    Text("Apply GPS to ${matches.size} Photos")
+                    Text("Apply GPS to ${if (matches.size <= 2000) matches.size else "the first 2000"} Photos")
                 }
             }
 
