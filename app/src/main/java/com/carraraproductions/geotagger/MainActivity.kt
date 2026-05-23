@@ -1,6 +1,7 @@
 package com.carraraproductions.geotagger
 
 import android.Manifest
+import android.app.Activity
 import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
@@ -13,12 +14,14 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -37,10 +40,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.exifinterface.media.ExifInterface
+import coil3.compose.AsyncImage
 import com.carraraproductions.geotagger.ui.theme.GeoTaggerTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -48,18 +53,16 @@ import kotlinx.coroutines.withContext
 import java.time.Duration
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
-import java.time.temporal.ChronoUnit
-import kotlin.math.*
 
 data class PhotoInfo(
     val uri: Uri,
-    val name: String, // User-friendly name of the image (usually the filename without any directories)
+    val name: String, // User-friendly name of the image
     val dateTaken: LocalDateTime,
 )
 
 data class PhotoInfoWithGPS(
     val uri: Uri,
-    val name: String, // User-friendly name of the image (usually the filename without any directories)
+    val name: String, // User-friendly name of the image
     val dateTaken: LocalDateTime,
     val latLon: Pair<Double, Double>,
 )
@@ -106,10 +109,27 @@ fun GeoTaggerApp() {
                 photosWithGps = allPhotos.first
                 photosWithoutGps = allPhotos.second
                 isScanning = false
-                statusMessage = "Found ${photosWithGps.size+photosWithoutGps.size} images."
+                statusMessage = "Found ${photosWithGps.size + photosWithoutGps.size} images."
             }
         } else {
             statusMessage = "Permissions denied. Cannot access gallery."
+        }
+    }
+
+    // Launcher for Scoped Storage write permission request (Android 11+)
+    val writeLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            scope.launch {
+                statusMessage = "Applying GPS updates..."
+                isScanning = true
+                val updatedCount = applyGpsUpdates(context, matches)
+                isScanning = false
+                statusMessage = "Successfully updated $updatedCount images!"
+            }
+        } else {
+            statusMessage = "Write permission was denied."
         }
     }
 
@@ -182,9 +202,24 @@ fun GeoTaggerApp() {
                             statusMessage = "Found ${matches.size} potential matches!"
 
                         }
-                    }
+                    },
+                    enabled = !isScanning
                 ) {
                     Text("Find Matches by Time")
+                }
+            }
+
+            if (matches.isNotEmpty()) {
+                Button(
+                    onClick = {
+                        // Request user permission to modify files
+                        val urisToModify = matches.map { it.first.uri }
+                        val pendingIntent = MediaStore.createWriteRequest(context.contentResolver, urisToModify)
+                        writeLauncher.launch(IntentSenderRequest.Builder(pendingIntent).build())
+                    },
+                    enabled = !isScanning
+                ) {
+                    Text("Apply GPS to ${matches.size} Photos")
                 }
             }
 
@@ -196,9 +231,9 @@ fun GeoTaggerApp() {
                 items(matches) { pair ->
                     val (photo, match) = pair
                     Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                        Column(modifier = Modifier.padding(8.dp)) {
-                            Text(photo.name, style = MaterialTheme.typography.bodySmall)
-                            Text("Match found! Suggested GPS from: ${match.name}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelSmall)
+                        Row(modifier = Modifier.height(256.dp).padding(8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            AsyncImage(model = photo.uri, contentDescription = null, modifier = Modifier.weight(1f), contentScale = ContentScale.Crop)
+                            AsyncImage(model = match.uri, contentDescription = null, modifier = Modifier.weight(1f), contentScale = ContentScale.Crop)
                         }
                     }
                 }
@@ -237,49 +272,52 @@ suspend fun scanPhotos(context: Context): Pair<List<PhotoInfoWithGPS>, List<Phot
                 val photoUri = MediaStore.setRequireOriginal(uri)
                 context.contentResolver.openInputStream(photoUri)?.use { input ->
                     val exif = ExifInterface(input)
-
-                    val exifDateTime = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL) ?: continue
-                    val dateTimeNullable = LocalDateTime.parse(exifDateTime, DateTimeFormatter.ofPattern("yyyy:MM:dd HH:mm:ss"))
-                    val dateTime = dateTimeNullable ?: continue
+                    val exifDateTime = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL) ?: return@use
+                    val dateTime = LocalDateTime.parse(exifDateTime, DateTimeFormatter.ofPattern("yyyy:MM:dd HH:mm:ss"))
 
                     val latLong = exif.latLong
                     if (latLong != null && latLong.size >= 2) {
-                        val lat = latLong[0]
-                        val lon = latLong[1]
-
-                        photosWithGPS.add(PhotoInfoWithGPS(uri, name, dateTime, Pair(lat, lon)))
+                        photosWithGPS.add(PhotoInfoWithGPS(uri, name, dateTime, Pair(latLong[0], latLong[1])))
                     } else {
                         photosWithoutGPS.add(PhotoInfo(uri, name, dateTime))
                     }
-
                 }
             } catch (e: Exception) {
-                Log.e("scanPhotos", "Something went wrong when reading the image's metadata (uri: ${uri})", e)
+                Log.e("scanPhotos", "Error reading metadata for $uri", e)
             }
         }
     }
-
     Pair(photosWithGPS, photosWithoutGPS)
 }
 
-/**
- * NonGPS with GPS match rules:
- * - If a nonGPS picture is taken within 2 hours of a GPS picture, it's a match (maybe too lax)
- * - If a nonGPS picture is taken between two other CONSECUTIVE GPS pictures that are 1 kilometer apart from each other (irrespective of time), it's a match with the first one
- */
 suspend fun findMatches(photosWithGPS: List<PhotoInfoWithGPS>, photosWithoutGPS: List<PhotoInfo>): List<Pair<PhotoInfo, PhotoInfoWithGPS>> = withContext(Dispatchers.Default) {
     val matches = mutableListOf<Pair<PhotoInfo, PhotoInfoWithGPS>>()
-
     for (nonGps in photosWithoutGPS) {
-        // Extremely naive implementation of rule 1, but simple to maintain for now
         val rule1Match = photosWithGPS.minByOrNull { Duration.between(it.dateTaken, nonGps.dateTaken).abs() }
         if (rule1Match != null && Duration.between(rule1Match.dateTaken, nonGps.dateTaken).abs() <= Duration.ofHours(2)) {
             matches.add(Pair(nonGps, rule1Match))
-            continue
         }
-
-        // TODO: Rule 2?
     }
-
     matches
+}
+
+/**
+ * Commits the GPS data from the matched photos to the target image files.
+ */
+suspend fun applyGpsUpdates(context: Context, matches: List<Pair<PhotoInfo, PhotoInfoWithGPS>>): Int = withContext(Dispatchers.IO) {
+    var count = 0
+    for ((target, source) in matches) {
+        try {
+            // Open for read-write access
+            context.contentResolver.openFileDescriptor(target.uri, "rw")?.use { pfd ->
+                val exif = ExifInterface(pfd.fileDescriptor)
+                exif.setLatLong(source.latLon.first, source.latLon.second)
+                exif.saveAttributes()
+                count++
+            }
+        } catch (e: Exception) {
+            Log.e("applyGpsUpdates", "Failed to update GPS for ${target.uri}", e)
+        }
+    }
+    count
 }
