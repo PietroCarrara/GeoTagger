@@ -45,19 +45,25 @@ import com.carraraproductions.geotagger.ui.theme.GeoTaggerTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.time.Duration
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
-import kotlin.math.abs
+import java.time.temporal.ChronoUnit
+import kotlin.math.*
 
-/**
- * Data class representing a photo's metadata.
- */
 data class PhotoInfo(
     val uri: Uri,
-    val name: String,
+    val name: String, // User-friendly name of the image (usually the filename without any directories)
     val dateTaken: LocalDateTime,
-    val latLon: Pair<Double, Double>?,
 )
+
+data class PhotoInfoWithGPS(
+    val uri: Uri,
+    val name: String, // User-friendly name of the image (usually the filename without any directories)
+    val dateTaken: LocalDateTime,
+    val latLon: Pair<Double, Double>,
+)
+
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -76,9 +82,9 @@ fun GeoTaggerApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var photosWithGps by remember { mutableStateOf<List<PhotoInfo>>(emptyList()) }
+    var photosWithGps by remember { mutableStateOf<List<PhotoInfoWithGPS>>(emptyList()) }
     var photosWithoutGps by remember { mutableStateOf<List<PhotoInfo>>(emptyList()) }
-    var matches by remember { mutableStateOf<List<Pair<PhotoInfo, PhotoInfo>>>(emptyList()) }
+    var matches by remember { mutableStateOf<List<Pair<PhotoInfo, PhotoInfoWithGPS>>>(emptyList()) }
     var isScanning by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf("Tap Scan to begin.") }
 
@@ -97,10 +103,10 @@ fun GeoTaggerApp() {
                 statusMessage = "Scanning storage..."
                 isScanning = true
                 val allPhotos = scanPhotos(context)
-                photosWithGps = allPhotos.filter { it.latLon != null }
-                photosWithoutGps = allPhotos.filter { it.latLon == null }
+                photosWithGps = allPhotos.first
+                photosWithoutGps = allPhotos.second
                 isScanning = false
-                statusMessage = "Found ${allPhotos.size} images."
+                statusMessage = "Found ${photosWithGps.size+photosWithoutGps.size} images."
             }
         } else {
             statusMessage = "Permissions denied. Cannot access gallery."
@@ -128,8 +134,8 @@ fun GeoTaggerApp() {
                             statusMessage = "Scanning storage..."
                             isScanning = true
                             val allPhotos = scanPhotos(context)
-                            photosWithGps = allPhotos.filter { it.latLon != null }
-                            photosWithoutGps = allPhotos.filter { it.latLon == null }
+                            photosWithGps = allPhotos.first
+                            photosWithoutGps = allPhotos.second
                             isScanning = false
                             statusMessage = "Scan complete."
                         }
@@ -178,17 +184,15 @@ fun GeoTaggerApp() {
 
             HorizontalDivider()
 
-            Text("Images Missing GPS", style = MaterialTheme.typography.titleMedium, modifier = Modifier.align(Alignment.Start))
+            Text("Matches Found", style = MaterialTheme.typography.titleMedium, modifier = Modifier.align(Alignment.Start))
             
             LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                items(photosWithoutGps) { photo ->
-                    val match = matches.find { it.first.uri == photo.uri }?.second
+                items(matches) { pair ->
+                    val (photo, match) = pair
                     Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                         Column(modifier = Modifier.padding(8.dp)) {
                             Text(photo.name, style = MaterialTheme.typography.bodySmall)
-                            if (match != null) {
-                                Text("Match found! Suggested GPS from: ${match.name}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelSmall)
-                            }
+                            Text("Match found! Suggested GPS from: ${match.name}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelSmall)
                         }
                     }
                 }
@@ -197,8 +201,9 @@ fun GeoTaggerApp() {
     }
 }
 
-suspend fun scanPhotos(context: Context): List<PhotoInfo> = withContext(Dispatchers.IO) {
-    val photoList = mutableListOf<PhotoInfo>()
+suspend fun scanPhotos(context: Context): Pair<List<PhotoInfoWithGPS>, List<PhotoInfo>> = withContext(Dispatchers.IO) {
+    val photosWithGPS = mutableListOf<PhotoInfoWithGPS>()
+    val photosWithoutGPS = mutableListOf<PhotoInfo>()
     val projection = arrayOf(
         MediaStore.Images.Media._ID,
         MediaStore.Images.Media.DISPLAY_NAME
@@ -211,7 +216,7 @@ suspend fun scanPhotos(context: Context): List<PhotoInfo> = withContext(Dispatch
         projection,
         null,
         null,
-        "${MediaStore.Images.Media.DATE_TAKEN} DESC"
+        "${MediaStore.Images.Media.DATE_TAKEN} ASC" // IMPORTANT: We must guarantee ordered insertion in the resulting lists
     )?.use { cursor ->
         val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
         val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
@@ -227,8 +232,8 @@ suspend fun scanPhotos(context: Context): List<PhotoInfo> = withContext(Dispatch
                 context.contentResolver.openInputStream(photoUri)?.use { input ->
                     val exif = ExifInterface(input)
 
-                    val dateTimeNullable = LocalDateTime.parse(exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL),
-                        DateTimeFormatter.ofPattern("yyyy:MM:dd HH:mm:ss"))
+                    val exifDateTime = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL) ?: continue
+                    val dateTimeNullable = LocalDateTime.parse(exifDateTime, DateTimeFormatter.ofPattern("yyyy:MM:dd HH:mm:ss"))
                     val dateTime = dateTimeNullable ?: continue
 
                     val latLong = exif.latLong
@@ -236,9 +241,9 @@ suspend fun scanPhotos(context: Context): List<PhotoInfo> = withContext(Dispatch
                         val lat = latLong[0]
                         val lon = latLong[1]
 
-                        photoList.add(PhotoInfo(uri, name, dateTime, Pair(lat, lon)))
+                        photosWithGPS.add(PhotoInfoWithGPS(uri, name, dateTime, Pair(lat, lon)))
                     } else {
-                        photoList.add(PhotoInfo(uri, name, dateTime, null))
+                        photosWithoutGPS.add(PhotoInfo(uri, name, dateTime))
                     }
 
                 }
@@ -247,14 +252,117 @@ suspend fun scanPhotos(context: Context): List<PhotoInfo> = withContext(Dispatch
             }
         }
     }
-    photoList
+
+    Pair(photosWithGPS, photosWithoutGPS)
 }
 
 /**
- * Logic to find untagged photos that were taken near a tagged photo in time.
+ * NonGPS with GPS match rules:
+ * - If a nonGPS picture is taken within 2 hours of a GPS picture, it's a match
+ * - If a nonGPS picture is taken between two other CONSECUTIVE GPS pictures that are 1 kilometer apart from each other (irrespective of time), it's a match with the first one
  */
-fun findMatches(tagged: List<PhotoInfo>, untagged: List<PhotoInfo>): List<Pair<PhotoInfo, PhotoInfo>> {
-    val matches = mutableListOf<Pair<PhotoInfo, PhotoInfo>>()
-    // TODO
+fun findMatches(photosWithGPS: List<PhotoInfoWithGPS>, photosWithoutGPS: List<PhotoInfo>): List<Pair<PhotoInfo, PhotoInfoWithGPS>> {
+    val MAX_TEMPORAL_DISTANCE = Duration.ofHours(2)
+    val MAX_DISTANCE_METERS = 1000.0
+
+    val matches = mutableListOf<Pair<PhotoInfo, PhotoInfoWithGPS>>()
+    val withGPSIterator = photosWithGPS.listIterator()
+    val withoutGPSIterator = photosWithoutGPS.listIterator()
+
+    var prevWithGPS: PhotoInfoWithGPS? = null
+    var withGPS = withGPSIterator.next()
+    var withoutGPS = withoutGPSIterator.next()
+
+    while (true) {
+        // Matching rule 1
+        val picsTemporalDistance = Duration.between(withoutGPS.dateTaken, withGPS.dateTaken)
+        if (picsTemporalDistance.abs() < MAX_TEMPORAL_DISTANCE) {
+            matches.add(Pair(withoutGPS, withGPS))
+        }
+        // Matching rule 2
+        else if (prevWithGPS != null && latLonDistanceMeters(withGPS.latLon, prevWithGPS.latLon) < MAX_DISTANCE_METERS && withoutGPS.dateTaken >= prevWithGPS.dateTaken && withoutGPS.dateTaken <= withGPS.dateTaken) {
+            matches.add(Pair(withoutGPS, prevWithGPS))
+        }
+
+        // Advancing iterators
+        if (withoutGPS.dateTaken < withGPS.dateTaken) {
+            // If noGPS is behind, advance until it's close enough or ahead
+            val nextWithoutGPS = advanceUntilTimeOrMore(withoutGPSIterator, withGPS.dateTaken.minus(MAX_TEMPORAL_DISTANCE))
+            if (nextWithoutGPS != null) {
+                withoutGPS = nextWithoutGPS
+            } else {
+                // No more nonGPS pictures that can go close to the pictures with GPS, give up
+                break
+            }
+        } else if (withGPSIterator.hasNext()) {
+            if (prevWithGPS != null) {
+                val nextWithGPS = advanceUntilMaxDistance(withGPSIterator, prevWithGPS.latLon, MAX_DISTANCE_METERS)
+                // Maybe we can advance the second GPS picture, but not the first, to broaden the 2nd rule matching area
+                if (nextWithGPS != null) {
+                    withGPS = nextWithGPS
+                } else {
+                    prevWithGPS = withGPS
+                    withGPS = withGPSIterator.next()
+                }
+            } else {
+                prevWithGPS = withGPS
+                withGPS = withGPSIterator.next()
+            }
+        } else {
+            break
+        }
+    }
+
     return matches
+}
+
+
+fun advanceUntilTimeOrMore(
+    withoutGPSIterator: ListIterator<PhotoInfo>,
+    dateTaken: LocalDateTime
+): PhotoInfo? {
+    while (withoutGPSIterator.hasNext()) {
+        val next = withoutGPSIterator.next()
+        if (next.dateTaken >= dateTaken) {
+            return next
+        }
+    }
+
+    return null
+}
+
+fun advanceUntilMaxDistance(
+    withGPSIterator: ListIterator<PhotoInfoWithGPS>,
+    origin: Pair<Double, Double>,
+    maxDistanceMeters: Double
+): PhotoInfoWithGPS? {
+    var best: PhotoInfoWithGPS? = null
+
+    while (withGPSIterator.hasNext()) {
+        val next = withGPSIterator.next()
+        if (latLonDistanceMeters(origin, next.latLon) < maxDistanceMeters) {
+            best = next
+        } else {
+            // Return it to the correct state, since we can't advance (this is because this iterator lacks a peek method)
+            withGPSIterator.previous()
+            return best
+        }
+    }
+
+    return best
+}
+
+fun latLonDistanceMeters(latLon: Pair<Double, Double>, latLon2: Pair<Double, Double>): Double {
+    val r = 6371e3 // Earth radius in meters
+    val phi1 = latLon.first * PI / 180
+    val phi2 = latLon2.first * PI / 180
+    val deltaPhi = (latLon2.first - latLon.first) * PI / 180
+    val deltaLambda = (latLon2.second - latLon.second) * PI / 180
+
+    val a = sin(deltaPhi / 2) * sin(deltaPhi / 2) +
+            cos(phi1) * cos(phi2) *
+            sin(deltaLambda / 2) * sin(deltaLambda / 2)
+    val c = 2 * atan2(sqrt(a), sqrt(1 - a))
+
+    return r * c // distance in meters
 }
