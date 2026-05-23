@@ -174,8 +174,14 @@ fun GeoTaggerApp() {
             if (photosWithoutGps.isNotEmpty() && photosWithGps.isNotEmpty()) {
                 Button(
                     onClick = {
-                        matches = findMatches(photosWithGps, photosWithoutGps)
-                        statusMessage = "Found ${matches.size} potential matches!"
+                        scope.launch {
+                            statusMessage = "Finding matches..."
+                            isScanning = true
+                            matches = findMatches(photosWithGps, photosWithoutGps)
+                            isScanning = false
+                            statusMessage = "Found ${matches.size} potential matches!"
+
+                        }
                     }
                 ) {
                     Text("Find Matches by Time")
@@ -258,111 +264,22 @@ suspend fun scanPhotos(context: Context): Pair<List<PhotoInfoWithGPS>, List<Phot
 
 /**
  * NonGPS with GPS match rules:
- * - If a nonGPS picture is taken within 2 hours of a GPS picture, it's a match
+ * - If a nonGPS picture is taken within 2 hours of a GPS picture, it's a match (maybe too lax)
  * - If a nonGPS picture is taken between two other CONSECUTIVE GPS pictures that are 1 kilometer apart from each other (irrespective of time), it's a match with the first one
  */
-fun findMatches(photosWithGPS: List<PhotoInfoWithGPS>, photosWithoutGPS: List<PhotoInfo>): List<Pair<PhotoInfo, PhotoInfoWithGPS>> {
-    val MAX_TEMPORAL_DISTANCE = Duration.ofHours(2)
-    val MAX_DISTANCE_METERS = 1000.0
-
+suspend fun findMatches(photosWithGPS: List<PhotoInfoWithGPS>, photosWithoutGPS: List<PhotoInfo>): List<Pair<PhotoInfo, PhotoInfoWithGPS>> = withContext(Dispatchers.Default) {
     val matches = mutableListOf<Pair<PhotoInfo, PhotoInfoWithGPS>>()
-    val withGPSIterator = photosWithGPS.listIterator()
-    val withoutGPSIterator = photosWithoutGPS.listIterator()
 
-    var prevWithGPS: PhotoInfoWithGPS? = null
-    var withGPS = withGPSIterator.next()
-    var withoutGPS = withoutGPSIterator.next()
-
-    while (true) {
-        // Matching rule 1
-        val picsTemporalDistance = Duration.between(withoutGPS.dateTaken, withGPS.dateTaken)
-        if (picsTemporalDistance.abs() < MAX_TEMPORAL_DISTANCE) {
-            matches.add(Pair(withoutGPS, withGPS))
-        }
-        // Matching rule 2
-        else if (prevWithGPS != null && latLonDistanceMeters(withGPS.latLon, prevWithGPS.latLon) < MAX_DISTANCE_METERS && withoutGPS.dateTaken >= prevWithGPS.dateTaken && withoutGPS.dateTaken <= withGPS.dateTaken) {
-            matches.add(Pair(withoutGPS, prevWithGPS))
+    for (nonGps in photosWithoutGPS) {
+        // Extremely naive implementation of rule 1, but simple to maintain for now
+        val rule1Match = photosWithGPS.minByOrNull { Duration.between(it.dateTaken, nonGps.dateTaken).abs() }
+        if (rule1Match != null && Duration.between(rule1Match.dateTaken, nonGps.dateTaken).abs() <= Duration.ofHours(2)) {
+            matches.add(Pair(nonGps, rule1Match))
+            continue
         }
 
-        // Advancing iterators
-        if (withoutGPS.dateTaken < withGPS.dateTaken) {
-            // If noGPS is behind, advance until it's close enough or ahead
-            val nextWithoutGPS = advanceUntilTimeOrMore(withoutGPSIterator, withGPS.dateTaken.minus(MAX_TEMPORAL_DISTANCE))
-            if (nextWithoutGPS != null) {
-                withoutGPS = nextWithoutGPS
-            } else {
-                // No more nonGPS pictures that can go close to the pictures with GPS, give up
-                break
-            }
-        } else if (withGPSIterator.hasNext()) {
-            if (prevWithGPS != null) {
-                val nextWithGPS = advanceUntilMaxDistance(withGPSIterator, prevWithGPS.latLon, MAX_DISTANCE_METERS)
-                // Maybe we can advance the second GPS picture, but not the first, to broaden the 2nd rule matching area
-                if (nextWithGPS != null) {
-                    withGPS = nextWithGPS
-                } else {
-                    prevWithGPS = withGPS
-                    withGPS = withGPSIterator.next()
-                }
-            } else {
-                prevWithGPS = withGPS
-                withGPS = withGPSIterator.next()
-            }
-        } else {
-            break
-        }
+        // TODO: Rule 2?
     }
 
-    return matches
-}
-
-
-fun advanceUntilTimeOrMore(
-    withoutGPSIterator: ListIterator<PhotoInfo>,
-    dateTaken: LocalDateTime
-): PhotoInfo? {
-    while (withoutGPSIterator.hasNext()) {
-        val next = withoutGPSIterator.next()
-        if (next.dateTaken >= dateTaken) {
-            return next
-        }
-    }
-
-    return null
-}
-
-fun advanceUntilMaxDistance(
-    withGPSIterator: ListIterator<PhotoInfoWithGPS>,
-    origin: Pair<Double, Double>,
-    maxDistanceMeters: Double
-): PhotoInfoWithGPS? {
-    var best: PhotoInfoWithGPS? = null
-
-    while (withGPSIterator.hasNext()) {
-        val next = withGPSIterator.next()
-        if (latLonDistanceMeters(origin, next.latLon) < maxDistanceMeters) {
-            best = next
-        } else {
-            // Return it to the correct state, since we can't advance (this is because this iterator lacks a peek method)
-            withGPSIterator.previous()
-            return best
-        }
-    }
-
-    return best
-}
-
-fun latLonDistanceMeters(latLon: Pair<Double, Double>, latLon2: Pair<Double, Double>): Double {
-    val r = 6371e3 // Earth radius in meters
-    val phi1 = latLon.first * PI / 180
-    val phi2 = latLon2.first * PI / 180
-    val deltaPhi = (latLon2.first - latLon.first) * PI / 180
-    val deltaLambda = (latLon2.second - latLon.second) * PI / 180
-
-    val a = sin(deltaPhi / 2) * sin(deltaPhi / 2) +
-            cos(phi1) * cos(phi2) *
-            sin(deltaLambda / 2) * sin(deltaLambda / 2)
-    val c = 2 * atan2(sqrt(a), sqrt(1 - a))
-
-    return r * c // distance in meters
+    matches
 }
